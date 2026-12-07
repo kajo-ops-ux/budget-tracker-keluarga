@@ -280,7 +280,7 @@ with t1:
         st.dataframe(last5, use_container_width=True, hide_index=True)
 
 with t2:
-    c1, c2, c3, c4 = st.columns(2)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Pemasukan", format_rp(income))
     c2.metric("Pengeluaran", format_rp(spending))
     c3.metric("Sisa Saldo", format_rp(saldo))
@@ -297,11 +297,14 @@ with t2:
             "Aktual": format_rp(akt),
             "Sisa": format_rp(plan_nom - akt),
         })
-    st.dataframe(pd.DataFrame(pos_rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(pos_rows), width="stretch", hide_index=True)
 
     if not df_exp.empty:
         df_k = df_exp.groupby("Kategori", as_index=False)["Nominal"].sum()
-        st.plotly_chart(px.pie(df_k, names="Kategori", values="Nominal", hole=0.45, title="Pengeluaran per Kategori"), use_container_width=True)
+        st.plotly_chart(
+            px.pie(df_k, names="Kategori", values="Nominal", hole=0.45, title="Pengeluaran per Kategori"),
+            width="stretch",
+        )
 
 with t3:
     if df_p.empty:
