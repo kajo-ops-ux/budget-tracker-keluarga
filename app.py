@@ -2,6 +2,7 @@ from datetime import date
 import calendar
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
 
 st.set_page_config(
@@ -14,8 +15,8 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        .block-container {padding-top: 1.2rem; padding-bottom: 2.5rem;}
-        div.stButton > button {
+        .block-container {padding-top: 1.1rem; padding-bottom: 2.5rem;}
+        div.stButton > button, div.stFormSubmitButton > button {
             width: 100%;
             height: 3rem;
             font-weight: 700;
@@ -101,7 +102,7 @@ INITIAL_DATA = [
     ("2026-11-29", "Nasi Uduk 2 Porsi - Minggu 1", 30000, "Makan", "Belanja Mingguan Dapur & Bumbu (4 Minggu)", "Cash (Yunita)"),
     ("2026-11-29", "Soto 2 Porsi - Minggu 1", 29000, "Makan", "Belanja Mingguan Dapur & Bumbu (4 Minggu)", "Cash (Yunita)"),
     ("2026-11-30", "Ayam Kobana - Minggu 1", 34000, "Makan", "Belanja Mingguan Dapur & Bumbu (4 Minggu)", "Cash (Yunita)"),
-    ("2026-11-30", "Telur Ayam - Minggu 1", 26000, "Belanja", "Belanja Mingguan Dapur & Bumbu (4 Minggu)", "Cash (Yunita)"),
+    ("2026-11-30", "Telur Ayam - Minggu 1", 26000, "Makan", "Belanja Mingguan Dapur & Bumbu (4 Minggu)", "Cash (Yunita)"),
     ("2026-12-01", "Bensin Motor", 27000, "Transport", "Budget Harian Jajan & Operasional Suami", "Cash (Teja)"),
     ("2026-12-01", "Bensin & Jajan", 43000, "Makan", "Budget Harian Jajan & Operasional Suami", "Cash (Teja)"),
     ("2026-12-02", "Belanja Perlengkapan di MR.DIY", 184000, "Belanja", "Budget Harian Jajan & Operasional Suami", "Card (Teja)"),
@@ -133,37 +134,13 @@ def format_rp(val: int | float) -> str:
     return f"Rp{int(round(val)):,}".replace(",", ".")
 
 
-@st.cache_data(ttl=30)
-def load_csv_from_url(csv_url: str) -> pd.DataFrame | None:
-    if not csv_url.strip():
-        return None
+def get_webhook_url() -> str:
+    if "webhook_url" in st.session_state and st.session_state.webhook_url.strip():
+        return st.session_state.webhook_url.strip()
     try:
-        df = pd.read_csv(csv_url.strip())
-        needed = {"Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC"}
-        if not needed.issubset(set(df.columns)):
-            return None
-        df = df[df["Tanggal"].notna() & (df["Tanggal"].astype(str).str.strip() != "")].copy()
-        df["Nominal"] = (
-            pd.to_numeric(
-                df["Nominal"].astype(str).str.replace(r"[^0-9.-]", "", regex=True),
-                errors="coerce",
-            )
-            .fillna(0)
-            .astype(int)
-        )
-        df["Tanggal"] = df["Tanggal"].astype(str).str.strip()
-        df["Tanggal_dt"] = pd.to_datetime(df["Tanggal"], errors="coerce")
-        if "Periode Siklus Gaji" not in df.columns:
-            df["Periode Siklus Gaji"] = ""
-        df["Periode Siklus Gaji"] = df.apply(
-            lambda r: str(r["Periode Siklus Gaji"]).strip()
-            if str(r.get("Periode Siklus Gaji", "")).strip()
-            else (hitung_periode(r["Tanggal_dt"].date()) if pd.notna(r["Tanggal_dt"]) else ""),
-            axis=1,
-        )
-        return df[["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]]
+        return str(st.secrets.get("WEBHOOK_URL", "")).strip()
     except Exception:
-        return None
+        return ""
 
 
 def build_default_df() -> pd.DataFrame:
@@ -182,24 +159,70 @@ def build_default_df() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-if "transaksi" not in st.session_state:
-    st.session_state.transaksi = build_default_df()
+@st.cache_data(ttl=20)
+def fetch_sheet_data(webhook_url: str) -> pd.DataFrame | None:
+    if not webhook_url:
+        return None
+    try:
+        resp = requests.get(webhook_url, timeout=20)
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_rows = payload.get("data", [])
+        if not raw_rows:
+            return pd.DataFrame(columns=["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"])
+        df = pd.DataFrame(raw_rows)
+        df["Nominal"] = pd.to_numeric(df["Nominal"], errors="coerce").fillna(0).astype(int)
+        df["Tanggal"] = df["Tanggal"].astype(str).str.strip()
+        df["Tanggal_dt"] = pd.to_datetime(df["Tanggal"], errors="coerce")
+        df["Periode Siklus Gaji"] = df.apply(
+            lambda r: str(r.get("Periode Siklus Gaji", "")).strip()
+            if str(r.get("Periode Siklus Gaji", "")).strip()
+            else (hitung_periode(r["Tanggal_dt"].date()) if pd.notna(r["Tanggal_dt"]) else ""),
+            axis=1,
+        )
+        return df[["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]]
+    except Exception:
+        return None
+
+
+def kirim_ke_sheets(webhook_url: str, row_dict: dict) -> tuple[bool, str]:
+    if not webhook_url:
+        return False, "URL Web App Google Sheets belum diisi."
+    try:
+        resp = requests.post(webhook_url, json=row_dict, timeout=20)
+        resp.raise_for_status()
+        res_json = resp.json()
+        if res_json.get("status") == "ok":
+            st.cache_data.clear()
+            return True, f"Tersimpan ke Google Sheets (baris {res_json.get('row', '-')})!"
+        return False, res_json.get("message", "Gagal menyimpan ke Sheets.")
+    except Exception as e:
+        return False, f"Error koneksi ke Sheets: {e}"
+
 
 st.title("💰 Budget Tracker Keluarga")
 
-with st.expander("🔗 Sinkronisasi Link CSV Google Sheets (Opsional)"):
-    csv_link = st.text_input(
-        "Paste Publish-to-CSV URL tab Log Transaksi",
-        placeholder="https://docs.google.com/spreadsheets/d/.../pub?gid=...&single=true&output=csv",
+with st.expander("🔗 Koneksi Otomatis Google Sheets (Web App URL)"):
+    saved_url = get_webhook_url()
+    input_url = st.text_input(
+        "URL Web App Apps Script",
+        value=saved_url,
+        placeholder="https://script.google.com/macros/s/.../exec",
     )
-    if st.button("Muat Data dari Link CSV"):
-        loaded = load_csv_from_url(csv_link)
-        if loaded is not None and not loaded.empty:
-            st.session_state.transaksi = loaded
-            st.success("Data berhasil dimuat dari Google Sheets!")
-            st.rerun()
-        else:
-            st.warning("Link belum valid atau belum di-publish sebagai CSV. Tetap pakai data aktif saat ini.")
+    if st.button("Simpan URL & Tarik Data Terbaru"):
+        st.session_state.webhook_url = input_url.strip()
+        st.cache_data.clear()
+        st.rerun()
+
+active_url = get_webhook_url()
+sheet_df = fetch_sheet_data(active_url)
+
+if sheet_df is not None:
+    df_all = sheet_df.copy()
+    st.caption("🟢 Terhubung otomatis ke Google Sheets (Log Transaksi)")
+else:
+    df_all = build_default_df()
+    st.caption("🟡 Mode offline/awal — masukkan URL Web App di atas agar otomatis sinkron dengan Google Sheets.")
 
 periode_list = [
     hitung_periode(date(2026, 11, 25)),
@@ -210,7 +233,6 @@ periode_list = [
 ]
 periode_aktif = st.selectbox("Pilih Periode Siklus Gaji (Tgl 25 – 24)", periode_list, index=0)
 
-df_all = st.session_state.transaksi.copy()
 df_p = df_all[df_all["Periode Siklus Gaji"] == periode_aktif].copy()
 
 is_inc = df_p["Kategori"].isin(["Kerja (pemasukan)", "Return (by investment)"])
@@ -230,29 +252,32 @@ with t1:
         kat_in = st.selectbox("Kategori", KATEGORI_LIST, index=0)
         pos_in = st.selectbox("Pos Budget", POS_BUDGET_LIST, index=6)
         pic_in = st.selectbox("Sumber Dana & PIC", SUMBER_PIC_LIST, index=0)
-        simpan = st.form_submit_button("💾 Simpan Transaksi", type="primary")
+        simpan = st.form_submit_button("💾 Simpan & Update Google Sheets", type="primary")
 
         if simpan:
             if not ket_in.strip() or nom_in <= 0:
                 st.warning("Isi keterangan dan nominal (lebih dari 0) dulu ya.")
             else:
-                new_row = pd.DataFrame([{
+                payload = {
                     "Tanggal": tgl_in.strftime("%Y-%m-%d"),
                     "Keterangan": ket_in.strip(),
                     "Nominal": int(nom_in),
                     "Kategori": kat_in,
                     "Pos Budget": pos_in,
                     "Sumber Dana & PIC": pic_in,
-                    "Periode Siklus Gaji": hitung_periode(tgl_in),
-                }])
-                st.session_state.transaksi = pd.concat([st.session_state.transaksi, new_row], ignore_index=True)
-                st.success("Tersimpan ke tampilan web app!")
-                st.rerun()
+                }
+                ok, msg = kirim_ke_sheets(active_url, payload)
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
 
     st.caption("5 Transaksi Terakhir")
-    last5 = st.session_state.transaksi.tail(5).iloc[::-1][["Tanggal", "Keterangan", "Nominal", "Sumber Dana & PIC"]].copy()
-    last5["Nominal"] = last5["Nominal"].apply(format_rp)
-    st.dataframe(last5, use_container_width=True, hide_index=True)
+    if not df_all.empty:
+        last5 = df_all.tail(5).iloc[::-1][["Tanggal", "Keterangan", "Nominal", "Sumber Dana & PIC"]].copy()
+        last5["Nominal"] = last5["Nominal"].apply(format_rp)
+        st.dataframe(last5, use_container_width=True, hide_index=True)
 
 with t2:
     c1, c2, c3, c4 = st.columns(2)
@@ -285,9 +310,3 @@ with t3:
         disp = df_p.copy()
         disp["Nominal"] = disp["Nominal"].apply(format_rp)
         st.dataframe(disp, use_container_width=True, hide_index=True)
-        st.download_button(
-            "⬇️ Download CSV Log Transaksi",
-            data=df_all.to_csv(index=False).encode("utf-8"),
-            file_name="log_transaksi_keuangan.csv",
-            mime="text/csv",
-        )
