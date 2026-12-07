@@ -71,7 +71,7 @@ SUMBER_PIC_LIST = [
     "Salary",
 ]
 
-BUDGET_PLAN = [
+BUDGET_PLAN_DEFAULT = [
     ("Cicilan (6 Bulanan & CC BCA)", 1000000, "Lifestyle", "Teja - Rek Utama"),
     ("Listrik PLN (Token / Pasca)", 500000, "Needs", "Teja - Rek Utama"),
     ("WiFi Home Internet + Paket Data HP", 300000, "Needs", "Teja - Rek Utama"),
@@ -135,8 +135,6 @@ def format_rp(val: int | float) -> str:
 
 
 def get_webhook_url() -> str:
-    if "webhook_url" in st.session_state and st.session_state.webhook_url.strip():
-        return st.session_state.webhook_url.strip()
     try:
         return str(st.secrets.get("WEBHOOK_URL", "")).strip()
     except Exception:
@@ -159,6 +157,16 @@ def build_default_df() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def get_period_plan_map(periode_label: str) -> dict[str, int]:
+    if "period_budgets" not in st.session_state:
+        st.session_state.period_budgets = {}
+    if periode_label not in st.session_state.period_budgets:
+        st.session_state.period_budgets[periode_label] = {
+            pos_name: plan_nom for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT
+        }
+    return st.session_state.period_budgets[periode_label]
+
+
 @st.cache_data(ttl=20)
 def fetch_sheet_data(webhook_url: str) -> pd.DataFrame | None:
     if not webhook_url:
@@ -169,11 +177,22 @@ def fetch_sheet_data(webhook_url: str) -> pd.DataFrame | None:
         payload = resp.json()
         raw_rows = payload.get("data", [])
         if not raw_rows:
-            return pd.DataFrame(columns=["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"])
+            return pd.DataFrame(
+                columns=["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]
+            )
         df = pd.DataFrame(raw_rows)
-        df["Nominal"] = pd.to_numeric(df["Nominal"], errors="coerce").fillna(0).astype(int)
+        df["Nominal"] = (
+            pd.to_numeric(
+                df["Nominal"].astype(str).str.replace(r"[^0-9.-]", "", regex=True),
+                errors="coerce",
+            )
+            .fillna(0)
+            .astype(int)
+        )
         df["Tanggal"] = df["Tanggal"].astype(str).str.strip()
         df["Tanggal_dt"] = pd.to_datetime(df["Tanggal"], errors="coerce")
+        if "Periode Siklus Gaji" not in df.columns:
+            df["Periode Siklus Gaji"] = ""
         df["Periode Siklus Gaji"] = df.apply(
             lambda r: str(r.get("Periode Siklus Gaji", "")).strip()
             if str(r.get("Periode Siklus Gaji", "")).strip()
@@ -187,7 +206,7 @@ def fetch_sheet_data(webhook_url: str) -> pd.DataFrame | None:
 
 def kirim_ke_sheets(webhook_url: str, row_dict: dict) -> tuple[bool, str]:
     if not webhook_url:
-        return False, "URL Web App Google Sheets belum diisi."
+        return False, "WEBHOOK_URL belum diset di Secrets."
     try:
         resp = requests.post(webhook_url, json=row_dict, timeout=20)
         resp.raise_for_status()
@@ -202,27 +221,15 @@ def kirim_ke_sheets(webhook_url: str, row_dict: dict) -> tuple[bool, str]:
 
 st.title("💰 Budget Tracker Keluarga")
 
-with st.expander("🔗 Koneksi Otomatis Google Sheets (Web App URL)"):
-    saved_url = get_webhook_url()
-    input_url = st.text_input(
-        "URL Web App Apps Script",
-        value=saved_url,
-        placeholder="https://script.google.com/macros/s/.../exec",
-    )
-    if st.button("Simpan URL & Tarik Data Terbaru"):
-        st.session_state.webhook_url = input_url.strip()
-        st.cache_data.clear()
-        st.rerun()
-
-active_url = get_webhook_url()
-sheet_df = fetch_sheet_data(active_url)
+webhook_url = get_webhook_url()
+sheet_df = fetch_sheet_data(webhook_url)
 
 if sheet_df is not None:
     df_all = sheet_df.copy()
-    st.caption("🟢 Terhubung otomatis ke Google Sheets (Log Transaksi)")
 else:
-    df_all = build_default_df()
-    st.caption("🟡 Mode offline/awal — masukkan URL Web App di atas agar otomatis sinkron dengan Google Sheets.")
+    if "fallback_transaksi" not in st.session_state:
+        st.session_state.fallback_transaksi = build_default_df()
+    df_all = st.session_state.fallback_transaksi.copy()
 
 periode_list = [
     hitung_periode(date(2026, 11, 25)),
@@ -230,19 +237,36 @@ periode_list = [
     hitung_periode(date(2027, 1, 25)),
     hitung_periode(date(2027, 2, 25)),
     hitung_periode(date(2027, 3, 25)),
+    "Semua Periode (All)",
 ]
-periode_aktif = st.selectbox("Pilih Periode Siklus Gaji (Tgl 25 – 24)", periode_list, index=0)
 
-df_p = df_all[df_all["Periode Siklus Gaji"] == periode_aktif].copy()
+col_p, col_r = st.columns([4, 1])
+with col_p:
+    periode_aktif = st.selectbox("Tampilan Periode (Tgl 25 – 24)", periode_list, index=0)
+with col_r:
+    st.write("")
+    if st.button("🔄 Refresh"):
+        st.cache_data.clear()
+        st.rerun()
+
+is_all_periods = periode_aktif == "Semua Periode (All)"
+df_p = df_all.copy() if is_all_periods else df_all[df_all["Periode Siklus Gaji"] == periode_aktif].copy()
 
 is_inc = df_p["Kategori"].isin(["Kerja (pemasukan)", "Return (by investment)"])
 income = int(df_p.loc[is_inc, "Nominal"].sum())
 spending = int(df_p.loc[~is_inc, "Nominal"].sum())
 saldo = income - spending
-plan_total = sum(x[1] for x in BUDGET_PLAN)
+
+if is_all_periods:
+    active_period_keys = [p for p in periode_list if p != "Semua Periode (All)"]
+    plan_total = sum(sum(get_period_plan_map(p).values()) for p in active_period_keys)
+else:
+    plan_map_aktif = get_period_plan_map(periode_aktif)
+    plan_total = sum(plan_map_aktif.values())
+
 pct_pakai = (spending / plan_total * 100) if plan_total else 0.0
 
-t1, t2, t3 = st.tabs(["✍️ Form Input", "📊 Dashboard", "📜 Log Transaksi"])
+t1, t2, t3, t4 = st.tabs(["✍️ Input", "📊 Dashboard", "⚙️ Atur Budget", "📜 Log"])
 
 with t1:
     with st.form("form_input", clear_on_submit=True):
@@ -252,7 +276,7 @@ with t1:
         kat_in = st.selectbox("Kategori", KATEGORI_LIST, index=0)
         pos_in = st.selectbox("Pos Budget", POS_BUDGET_LIST, index=6)
         pic_in = st.selectbox("Sumber Dana & PIC", SUMBER_PIC_LIST, index=0)
-        simpan = st.form_submit_button("💾 Simpan & Update Google Sheets", type="primary")
+        simpan = st.form_submit_button("💾 Simpan & Update Sheets", type="primary")
 
         if simpan:
             if not ket_in.strip() or nom_in <= 0:
@@ -266,50 +290,136 @@ with t1:
                     "Pos Budget": pos_in,
                     "Sumber Dana & PIC": pic_in,
                 }
-                ok, msg = kirim_ke_sheets(active_url, payload)
-                if ok:
-                    st.success(msg)
-                    st.rerun()
+                if webhook_url:
+                    ok, msg = kirim_ke_sheets(webhook_url, payload)
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
                 else:
-                    st.error(msg)
+                    new_row = pd.DataFrame([{
+                        **payload,
+                        "Periode Siklus Gaji": hitung_periode(tgl_in),
+                    }])
+                    st.session_state.fallback_transaksi = pd.concat(
+                        [st.session_state.fallback_transaksi, new_row], ignore_index=True
+                    )
+                    st.success("Tersimpan ke sesi aktif!")
+                    st.rerun()
 
     st.caption("5 Transaksi Terakhir")
     if not df_all.empty:
         last5 = df_all.tail(5).iloc[::-1][["Tanggal", "Keterangan", "Nominal", "Sumber Dana & PIC"]].copy()
         last5["Nominal"] = last5["Nominal"].apply(format_rp)
-        st.dataframe(last5, use_container_width=True, hide_index=True)
+        st.dataframe(last5, width="stretch", hide_index=True)
 
 with t2:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Pemasukan", format_rp(income))
     c2.metric("Pengeluaran", format_rp(spending))
     c3.metric("Sisa Saldo", format_rp(saldo))
-    c4.metric("% vs Plan", f"{pct_pakai:.1f}%")
+    c4.metric("% vs Plan", f"{pct_pakai:.1f}%", f"Plan {format_rp(plan_total)}")
 
-    df_exp = df_p[~is_inc]
-    pos_rows = []
-    for pos_name, plan_nom, _, pic_rek in BUDGET_PLAN:
-        akt = int(df_exp.loc[df_exp["Pos Budget"] == pos_name, "Nominal"].sum())
-        pos_rows.append({
-            "Pos": pos_name,
-            "PIC": pic_rek,
-            "Plan": format_rp(plan_nom),
-            "Aktual": format_rp(akt),
-            "Sisa": format_rp(plan_nom - akt),
-        })
-    st.dataframe(pd.DataFrame(pos_rows), width="stretch", hide_index=True)
+    df_exp = df_p[~is_inc].copy()
+
+    if not is_all_periods:
+        st.subheader(f"Rencana vs Realisasi ({periode_aktif})")
+        pos_rows = []
+        for pos_name, _, _, pic_rek in BUDGET_PLAN_DEFAULT:
+            plan_val = plan_map_aktif.get(pos_name, 0)
+            akt_val = int(df_exp.loc[df_exp["Pos Budget"] == pos_name, "Nominal"].sum())
+            sisa_val = plan_val - akt_val
+            pos_rows.append({
+                "Pos": pos_name,
+                "PIC": pic_rek,
+                "Plan": format_rp(plan_val),
+                "Aktual": format_rp(akt_val),
+                "Sisa": format_rp(sisa_val),
+            })
+        st.dataframe(pd.DataFrame(pos_rows), width="stretch", hide_index=True)
+    else:
+        st.subheader("Kondisi Keuangan Seluruh Periode")
+        if not df_all.empty:
+            period_summary = []
+            for p_key in [p for p in periode_list if p != "Semua Periode (All)"]:
+                sub = df_all[df_all["Periode Siklus Gaji"] == p_key]
+                sub_inc_mask = sub["Kategori"].isin(["Kerja (pemasukan)", "Return (by investment)"])
+                inc_p = int(sub.loc[sub_inc_mask, "Nominal"].sum())
+                exp_p = int(sub.loc[~sub_inc_mask, "Nominal"].sum())
+                if inc_p > 0 or exp_p > 0 or p_key == hitung_periode(date(2026, 11, 25)):
+                    period_summary.append({
+                        "Periode": p_key,
+                        "Pemasukan": format_rp(inc_p),
+                        "Pengeluaran": format_rp(exp_p),
+                        "Surplus / Defisit": format_rp(inc_p - exp_p),
+                    })
+            if period_summary:
+                st.dataframe(pd.DataFrame(period_summary), width="stretch", hide_index=True)
 
     if not df_exp.empty:
-        df_k = df_exp.groupby("Kategori", as_index=False)["Nominal"].sum()
-        st.plotly_chart(
-            px.pie(df_k, names="Kategori", values="Nominal", hole=0.45, title="Pengeluaran per Kategori"),
-            width="stretch",
-        )
+        col_g1, col_g2 = st.columns(2)
+        with col_g1:
+            df_k = df_exp.groupby("Kategori", as_index=False)["Nominal"].sum()
+            st.plotly_chart(
+                px.pie(df_k, names="Kategori", values="Nominal", hole=0.45, title="Pengeluaran per Kategori"),
+                width="stretch",
+            )
+        with col_g2:
+            df_exp["PIC"] = df_exp["Sumber Dana & PIC"].apply(
+                lambda s: "Yunita" if "Yunita" in str(s) else ("Teja" if "Teja" in str(s) else "Lainnya")
+            )
+            df_pic = df_exp.groupby("PIC", as_index=False)["Nominal"].sum()
+            st.plotly_chart(
+                px.bar(df_pic, x="PIC", y="Nominal", title="Pengeluaran Teja vs Yunita"),
+                width="stretch",
+            )
 
 with t3:
+    st.subheader("Adjust Budget per Periode")
+    target_periods = [p for p in periode_list if p != "Semua Periode (All)"]
+    default_target_idx = target_periods.index(periode_aktif) if periode_aktif in target_periods else 0
+    periode_budget_target = st.selectbox(
+        "Pilih Periode yang Mau Di-Adjust",
+        options=target_periods,
+        index=default_target_idx,
+        key="select_budget_periode",
+    )
+
+    current_map = get_period_plan_map(periode_budget_target)
+    with st.form("form_adjust_budget"):
+        edited_vals = {}
+        for pos_name, default_nom, _, pic_rek in BUDGET_PLAN_DEFAULT:
+            edited_vals[pos_name] = st.number_input(
+                f"{pos_name} ({pic_rek})",
+                min_value=0,
+                step=25000,
+                value=int(current_map.get(pos_name, default_nom)),
+                key=f"budget_{periode_budget_target}_{pos_name}",
+            )
+        col_b1, col_b2 = st.columns(2)
+        with col_b1:
+            simpan_budget = st.form_submit_button("💾 Simpan Budget Periode Ini", type="primary")
+        with col_b2:
+            reset_budget = st.form_submit_button("↩️ Reset ke Default")
+
+        if simpan_budget:
+            st.session_state.period_budgets[periode_budget_target] = edited_vals
+            st.success(f"Budget periode {periode_budget_target} berhasil diperbarui (Total: {format_rp(sum(edited_vals.values()))})!")
+            st.rerun()
+
+        if reset_budget:
+            st.session_state.period_budgets[periode_budget_target] = {
+                pos_name: plan_nom for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT
+            }
+            st.info(f"Budget periode {periode_budget_target} dikembalikan ke nilai default.")
+            st.rerun()
+
+with t4:
+    st.subheader(f"Log Transaksi — {periode_aktif}")
     if df_p.empty:
-        st.info("Belum ada data di periode ini.")
+        st.info("Belum ada transaksi untuk pilihan ini.")
     else:
-        disp = df_p.copy()
+        disp = df_p[["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]].copy()
         disp["Nominal"] = disp["Nominal"].apply(format_rp)
-        st.dataframe(disp, use_container_width=True, hide_index=True)
+        st.dataframe(disp, width="stretch", hide_index=True)
