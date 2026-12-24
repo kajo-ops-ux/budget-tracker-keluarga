@@ -15,10 +15,10 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        .block-container {padding-top: 1.1rem; padding-bottom: 2.5rem;}
+        .block-container {padding-top: 1.0rem; padding-bottom: 2.5rem;}
         div.stButton > button, div.stFormSubmitButton > button {
             width: 100%;
-            height: 3rem;
+            height: 2.9rem;
             font-weight: 700;
             border-radius: 10px;
         }
@@ -157,58 +157,52 @@ def build_default_df() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def get_period_plan_map(periode_label: str) -> dict[str, int]:
-    if "period_budgets" not in st.session_state:
-        st.session_state.period_budgets = {}
-    if periode_label not in st.session_state.period_budgets:
-        st.session_state.period_budgets[periode_label] = {
-            pos_name: plan_nom for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT
-        }
-    return st.session_state.period_budgets[periode_label]
-
-
 @st.cache_data(ttl=20)
-def fetch_sheet_data(webhook_url: str) -> pd.DataFrame | None:
+def fetch_sheet_payload(webhook_url: str) -> dict | None:
     if not webhook_url:
         return None
     try:
         resp = requests.get(webhook_url, timeout=20)
         resp.raise_for_status()
         payload = resp.json()
+        if payload.get("status") != "ok":
+            return None
         raw_rows = payload.get("data", [])
         if not raw_rows:
-            return pd.DataFrame(
+            df = pd.DataFrame(
                 columns=["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]
             )
-        df = pd.DataFrame(raw_rows)
-        df["Nominal"] = (
-            pd.to_numeric(
-                df["Nominal"].astype(str).str.replace(r"[^0-9.-]", "", regex=True),
-                errors="coerce",
+        else:
+            df = pd.DataFrame(raw_rows)
+            df["Nominal"] = (
+                pd.to_numeric(
+                    df["Nominal"].astype(str).str.replace(r"[^0-9.-]", "", regex=True),
+                    errors="coerce",
+                )
+                .fillna(0)
+                .astype(int)
             )
-            .fillna(0)
-            .astype(int)
-        )
-        df["Tanggal"] = df["Tanggal"].astype(str).str.strip()
-        df["Tanggal_dt"] = pd.to_datetime(df["Tanggal"], errors="coerce")
-        if "Periode Siklus Gaji" not in df.columns:
-            df["Periode Siklus Gaji"] = ""
-        df["Periode Siklus Gaji"] = df.apply(
-            lambda r: str(r.get("Periode Siklus Gaji", "")).strip()
-            if str(r.get("Periode Siklus Gaji", "")).strip()
-            else (hitung_periode(r["Tanggal_dt"].date()) if pd.notna(r["Tanggal_dt"]) else ""),
-            axis=1,
-        )
-        return df[["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]]
+            df["Tanggal"] = df["Tanggal"].astype(str).str.strip()
+            df["Tanggal_dt"] = pd.to_datetime(df["Tanggal"], errors="coerce")
+            if "Periode Siklus Gaji" not in df.columns:
+                df["Periode Siklus Gaji"] = ""
+            df["Periode Siklus Gaji"] = df.apply(
+                lambda r: str(r.get("Periode Siklus Gaji", "")).strip()
+                if str(r.get("Periode Siklus Gaji", "")).strip()
+                else (hitung_periode(r["Tanggal_dt"].date()) if pd.notna(r["Tanggal_dt"]) else ""),
+                axis=1,
+            )
+            df = df[["Tanggal", "Keterangan", "Nominal", "Kategori", "Pos Budget", "Sumber Dana & PIC", "Periode Siklus Gaji"]]
+        return {"df": df, "budgets": payload.get("budgets", {}) or {}}
     except Exception:
         return None
 
 
-def kirim_ke_sheets(webhook_url: str, row_dict: dict) -> tuple[bool, str]:
+def kirim_transaksi_ke_sheets(webhook_url: str, row_dict: dict) -> tuple[bool, str]:
     if not webhook_url:
         return False, "WEBHOOK_URL belum diset di Secrets."
     try:
-        resp = requests.post(webhook_url, json=row_dict, timeout=20)
+        resp = requests.post(webhook_url, json={"action": "add_transaction", **row_dict}, timeout=20)
         resp.raise_for_status()
         res_json = resp.json()
         if res_json.get("status") == "ok":
@@ -219,17 +213,58 @@ def kirim_ke_sheets(webhook_url: str, row_dict: dict) -> tuple[bool, str]:
         return False, f"Error koneksi ke Sheets: {e}"
 
 
+def simpan_budget_ke_sheets(webhook_url: str, periode: str, budgets: dict[str, int]) -> tuple[bool, str]:
+    if not webhook_url:
+        return False, "Tersimpan di sesi aktif (WEBHOOK_URL belum diset di Secrets)."
+    try:
+        resp = requests.post(
+            webhook_url,
+            json={"action": "save_budget", "periode": periode, "budgets": budgets},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        res_json = resp.json()
+        if res_json.get("status") == "ok":
+            st.cache_data.clear()
+            return True, f"Budget {periode} tersimpan permanen ke Google Sheets!"
+        return False, res_json.get("message", "Gagal menyimpan budget ke Sheets.")
+    except Exception as e:
+        return False, f"Error simpan budget ke Sheets: {e}"
+
+
 st.title("💰 Budget Tracker Keluarga")
 
 webhook_url = get_webhook_url()
-sheet_df = fetch_sheet_data(webhook_url)
+sheet_payload = fetch_sheet_payload(webhook_url)
 
-if sheet_df is not None:
-    df_all = sheet_df.copy()
+if sheet_payload is not None:
+    df_all = sheet_payload["df"].copy()
+    remote_budgets = sheet_payload["budgets"]
 else:
     if "fallback_transaksi" not in st.session_state:
         st.session_state.fallback_transaksi = build_default_df()
     df_all = st.session_state.fallback_transaksi.copy()
+    remote_budgets = {}
+
+if "period_budgets" not in st.session_state:
+    st.session_state.period_budgets = {}
+
+# Sinkronkan budget dari Google Sheets bila belum di-override di sesi ini
+for p_key, pos_dict in remote_budgets.items():
+    if p_key not in st.session_state.period_budgets:
+        base_map = {pos_name: plan_nom for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT}
+        for pos_k, val_k in pos_dict.items():
+            base_map[pos_k] = int(val_k)
+        st.session_state.period_budgets[p_key] = base_map
+
+
+def get_period_plan_map(periode_label: str) -> dict[str, int]:
+    if periode_label not in st.session_state.period_budgets:
+        st.session_state.period_budgets[periode_label] = {
+            pos_name: plan_nom for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT
+        }
+    return st.session_state.period_budgets[periode_label]
+
 
 periode_list = [
     hitung_periode(date(2026, 11, 25)),
@@ -247,6 +282,9 @@ with col_r:
     st.write("")
     if st.button("🔄 Refresh"):
         st.cache_data.clear()
+        for k in list(st.session_state.keys()):
+            if k.startswith("draft_budget_"):
+                del st.session_state[k]
         st.rerun()
 
 is_all_periods = periode_aktif == "Semua Periode (All)"
@@ -257,9 +295,9 @@ income = int(df_p.loc[is_inc, "Nominal"].sum())
 spending = int(df_p.loc[~is_inc, "Nominal"].sum())
 saldo = income - spending
 
+target_periods = [p for p in periode_list if p != "Semua Periode (All)"]
 if is_all_periods:
-    active_period_keys = [p for p in periode_list if p != "Semua Periode (All)"]
-    plan_total = sum(sum(get_period_plan_map(p).values()) for p in active_period_keys)
+    plan_total = sum(sum(get_period_plan_map(p).values()) for p in target_periods)
 else:
     plan_map_aktif = get_period_plan_map(periode_aktif)
     plan_total = sum(plan_map_aktif.values())
@@ -291,7 +329,7 @@ with t1:
                     "Sumber Dana & PIC": pic_in,
                 }
                 if webhook_url:
-                    ok, msg = kirim_ke_sheets(webhook_url, payload)
+                    ok, msg = kirim_transaksi_ke_sheets(webhook_url, payload)
                     if ok:
                         st.success(msg)
                         st.rerun()
@@ -342,15 +380,17 @@ with t2:
         st.subheader("Kondisi Keuangan Seluruh Periode")
         if not df_all.empty:
             period_summary = []
-            for p_key in [p for p in periode_list if p != "Semua Periode (All)"]:
+            for p_key in target_periods:
                 sub = df_all[df_all["Periode Siklus Gaji"] == p_key]
                 sub_inc_mask = sub["Kategori"].isin(["Kerja (pemasukan)", "Return (by investment)"])
                 inc_p = int(sub.loc[sub_inc_mask, "Nominal"].sum())
                 exp_p = int(sub.loc[~sub_inc_mask, "Nominal"].sum())
+                plan_p = sum(get_period_plan_map(p_key).values())
                 if inc_p > 0 or exp_p > 0 or p_key == hitung_periode(date(2026, 11, 25)):
                     period_summary.append({
                         "Periode": p_key,
                         "Pemasukan": format_rp(inc_p),
+                        "Budget Plan": format_rp(plan_p),
                         "Pengeluaran": format_rp(exp_p),
                         "Surplus / Defisit": format_rp(inc_p - exp_p),
                     })
@@ -377,7 +417,6 @@ with t2:
 
 with t3:
     st.subheader("Adjust Budget per Periode")
-    target_periods = [p for p in periode_list if p != "Semua Periode (All)"]
     default_target_idx = target_periods.index(periode_aktif) if periode_aktif in target_periods else 0
     periode_budget_target = st.selectbox(
         "Pilih Periode yang Mau Di-Adjust",
@@ -396,7 +435,6 @@ with t3:
 
     draft_vals = st.session_state[state_key]
 
-    # Hitung pemasukan periode target buat pembanding total budget
     sub_inc = df_all[
         (df_all["Periode Siklus Gaji"] == periode_budget_target)
         & (df_all["Kategori"].isin(["Kerja (pemasukan)", "Return (by investment)"]))
@@ -408,28 +446,34 @@ with t3:
     m1, m2, m3 = st.columns(3)
     m1.metric("Total Budget Plan", format_rp(total_draft))
     m2.metric("Pemasukan Periode", format_rp(gaji_periode))
-    m3.metric("Sisa vs Pemasukan", format_rp(selisih_gaji), delta_color="normal" if selisih_gaji >= 0 else "inverse")
+    m3.metric(
+        "Sisa vs Pemasukan",
+        format_rp(selisih_gaji),
+        delta_color="normal" if selisih_gaji >= 0 else "inverse",
+    )
 
-    st.caption("Geser slider untuk estimasi cepat, atau ketik angka di kolom sebelah kanan untuk nominal presisi.")
+    st.caption("Geser slider untuk estimasi cepat, atau ketik angka di kolom kanan untuk nominal presisi.")
 
     for pos_name, default_nom, _, pic_rek in BUDGET_PLAN_DEFAULT:
         val_now = int(draft_vals.get(pos_name, default_nom))
         max_slider = max(2500000, ((val_now // 500000) + 2) * 500000)
+        k_s = f"sl_{periode_budget_target}_{pos_name}"
+        k_n = f"num_{periode_budget_target}_{pos_name}"
 
         with st.container(border=True):
             st.markdown(f"**{pos_name}** · *{pic_rek}*")
             col_s, col_n = st.columns([3, 2])
 
-            def _sync_from_slider(p=pos_name, k_s=f"sl_{periode_budget_target}_{pos_name}", k_n=f"num_{periode_budget_target}_{pos_name}"):
-                v = int(st.session_state[k_s])
+            def _sync_from_slider(p=pos_name, ks=k_s, kn=k_n):
+                v = int(st.session_state[ks])
                 st.session_state[state_key][p] = v
-                st.session_state[k_n] = v
+                st.session_state[kn] = v
 
-            def _sync_from_num(p=pos_name, k_s=f"sl_{periode_budget_target}_{pos_name}", k_n=f"num_{periode_budget_target}_{pos_name}"):
-                v = int(st.session_state[k_n])
+            def _sync_from_num(p=pos_name, ks=k_s, kn=k_n, mx=max_slider):
+                v = int(st.session_state[kn])
                 st.session_state[state_key][p] = v
-                if v <= max_slider:
-                    st.session_state[k_s] = v
+                if v <= mx:
+                    st.session_state[ks] = v
 
             col_s.slider(
                 "Geser",
@@ -437,7 +481,7 @@ with t3:
                 max_value=max_slider,
                 step=25000,
                 value=min(val_now, max_slider),
-                key=f"sl_{periode_budget_target}_{pos_name}",
+                key=k_s,
                 on_change=_sync_from_slider,
                 label_visibility="collapsed",
             )
@@ -446,7 +490,7 @@ with t3:
                 min_value=0,
                 step=25000,
                 value=val_now,
-                key=f"num_{periode_budget_target}_{pos_name}",
+                key=k_n,
                 on_change=_sync_from_num,
                 label_visibility="collapsed",
             )
@@ -454,8 +498,13 @@ with t3:
     col_b1, col_b2 = st.columns(2)
     with col_b1:
         if st.button("💾 Simpan Budget Periode Ini", type="primary", key="btn_save_budget"):
-            st.session_state.period_budgets[periode_budget_target] = dict(st.session_state[state_key])
-            st.success(f"Budget {periode_budget_target} tersimpan (Total: {format_rp(sum(st.session_state[state_key].values()))}).")
+            saved_dict = {k: int(v) for k, v in st.session_state[state_key].items()}
+            st.session_state.period_budgets[periode_budget_target] = dict(saved_dict)
+            ok, msg = simpan_budget_ke_sheets(webhook_url, periode_budget_target, saved_dict)
+            if ok:
+                st.success(msg)
+            else:
+                st.warning(msg)
             st.rerun()
     with col_b2:
         if st.button("↩️ Reset ke Default", key="btn_reset_budget"):
@@ -465,7 +514,11 @@ with t3:
             for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT:
                 st.session_state[f"sl_{periode_budget_target}_{pos_name}"] = int(plan_nom)
                 st.session_state[f"num_{periode_budget_target}_{pos_name}"] = int(plan_nom)
-            st.info(f"Budget {periode_budget_target} dikembalikan ke default.")
+            ok, msg = simpan_budget_ke_sheets(webhook_url, periode_budget_target, default_map)
+            if ok:
+                st.success(f"Reset & tersimpan ke Sheets: {periode_budget_target}")
+            else:
+                st.info(f"Budget {periode_budget_target} dikembalikan ke default.")
             st.rerun()
 
 with t4:
