@@ -387,32 +387,85 @@ with t3:
     )
 
     current_map = get_period_plan_map(periode_budget_target)
-    with st.form("form_adjust_budget"):
-        edited_vals = {}
-        for pos_name, default_nom, _, pic_rek in BUDGET_PLAN_DEFAULT:
-            edited_vals[pos_name] = st.number_input(
-                f"{pos_name} ({pic_rek})",
+    state_key = f"draft_budget_{periode_budget_target}"
+    if state_key not in st.session_state:
+        st.session_state[state_key] = {
+            pos_name: int(current_map.get(pos_name, default_nom))
+            for pos_name, default_nom, _, _ in BUDGET_PLAN_DEFAULT
+        }
+
+    draft_vals = st.session_state[state_key]
+
+    # Hitung pemasukan periode target buat pembanding total budget
+    sub_inc = df_all[
+        (df_all["Periode Siklus Gaji"] == periode_budget_target)
+        & (df_all["Kategori"].isin(["Kerja (pemasukan)", "Return (by investment)"]))
+    ]
+    gaji_periode = int(sub_inc["Nominal"].sum()) if not sub_inc.empty else 7000000
+    total_draft = sum(draft_vals.values())
+    selisih_gaji = gaji_periode - total_draft
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total Budget Plan", format_rp(total_draft))
+    m2.metric("Pemasukan Periode", format_rp(gaji_periode))
+    m3.metric("Sisa vs Pemasukan", format_rp(selisih_gaji), delta_color="normal" if selisih_gaji >= 0 else "inverse")
+
+    st.caption("Geser slider untuk estimasi cepat, atau ketik angka di kolom sebelah kanan untuk nominal presisi.")
+
+    for pos_name, default_nom, _, pic_rek in BUDGET_PLAN_DEFAULT:
+        val_now = int(draft_vals.get(pos_name, default_nom))
+        max_slider = max(2500000, ((val_now // 500000) + 2) * 500000)
+
+        with st.container(border=True):
+            st.markdown(f"**{pos_name}** · *{pic_rek}*")
+            col_s, col_n = st.columns([3, 2])
+
+            def _sync_from_slider(p=pos_name, k_s=f"sl_{periode_budget_target}_{pos_name}", k_n=f"num_{periode_budget_target}_{pos_name}"):
+                v = int(st.session_state[k_s])
+                st.session_state[state_key][p] = v
+                st.session_state[k_n] = v
+
+            def _sync_from_num(p=pos_name, k_s=f"sl_{periode_budget_target}_{pos_name}", k_n=f"num_{periode_budget_target}_{pos_name}"):
+                v = int(st.session_state[k_n])
+                st.session_state[state_key][p] = v
+                if v <= max_slider:
+                    st.session_state[k_s] = v
+
+            col_s.slider(
+                "Geser",
+                min_value=0,
+                max_value=max_slider,
+                step=25000,
+                value=min(val_now, max_slider),
+                key=f"sl_{periode_budget_target}_{pos_name}",
+                on_change=_sync_from_slider,
+                label_visibility="collapsed",
+            )
+            col_n.number_input(
+                "Nominal (Rp)",
                 min_value=0,
                 step=25000,
-                value=int(current_map.get(pos_name, default_nom)),
-                key=f"budget_{periode_budget_target}_{pos_name}",
+                value=val_now,
+                key=f"num_{periode_budget_target}_{pos_name}",
+                on_change=_sync_from_num,
+                label_visibility="collapsed",
             )
-        col_b1, col_b2 = st.columns(2)
-        with col_b1:
-            simpan_budget = st.form_submit_button("💾 Simpan Budget Periode Ini", type="primary")
-        with col_b2:
-            reset_budget = st.form_submit_button("↩️ Reset ke Default")
 
-        if simpan_budget:
-            st.session_state.period_budgets[periode_budget_target] = edited_vals
-            st.success(f"Budget periode {periode_budget_target} berhasil diperbarui (Total: {format_rp(sum(edited_vals.values()))})!")
+    col_b1, col_b2 = st.columns(2)
+    with col_b1:
+        if st.button("💾 Simpan Budget Periode Ini", type="primary", key="btn_save_budget"):
+            st.session_state.period_budgets[periode_budget_target] = dict(st.session_state[state_key])
+            st.success(f"Budget {periode_budget_target} tersimpan (Total: {format_rp(sum(st.session_state[state_key].values()))}).")
             st.rerun()
-
-        if reset_budget:
-            st.session_state.period_budgets[periode_budget_target] = {
-                pos_name: plan_nom for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT
-            }
-            st.info(f"Budget periode {periode_budget_target} dikembalikan ke nilai default.")
+    with col_b2:
+        if st.button("↩️ Reset ke Default", key="btn_reset_budget"):
+            default_map = {pos_name: int(plan_nom) for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT}
+            st.session_state.period_budgets[periode_budget_target] = dict(default_map)
+            st.session_state[state_key] = dict(default_map)
+            for pos_name, plan_nom, _, _ in BUDGET_PLAN_DEFAULT:
+                st.session_state[f"sl_{periode_budget_target}_{pos_name}"] = int(plan_nom)
+                st.session_state[f"num_{periode_budget_target}_{pos_name}"] = int(plan_nom)
+            st.info(f"Budget {periode_budget_target} dikembalikan ke default.")
             st.rerun()
 
 with t4:
